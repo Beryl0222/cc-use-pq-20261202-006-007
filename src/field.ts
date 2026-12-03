@@ -46,7 +46,8 @@ export function createField(width: number, rows: number): Field {
 }
 
 export function writeSample(
-  field: Field, index: number, value: number, variance: number,
+  field: Pick<Field, 'values' | 'variance' | 'coverage' | 'available' | 'reason' | 'cameras'>,
+  index: number, value: number, variance: number,
   coverage: number, cameras: number, reason = 0,
 ): void {
   field.values[index] = value;

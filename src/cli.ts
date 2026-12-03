@@ -1,6 +1,13 @@
 import { statSync, readFileSync } from 'node:fs';
+import { resolve, dirname, isAbsolute } from 'node:path';
 import { InputError, parseJson } from './contract.js';
 import { InspectionStore, Conflict, Missing } from './store.js';
+import { readSetup } from './setup.js';
+import { readRollManifest, JsonlRowStream } from './rollio.js';
+import { readWindowing } from './windowing.js';
+import { driveRoll } from './roll-driver.js';
+import { fingerprint } from './roll-driver.js';
+import type { RowStream } from './rollio.js';
 
 function read(path: string) {
   const entry = statSync(path);
@@ -14,7 +21,7 @@ function read(path: string) {
 interface Command {
   arguments: string[];
   description: string;
-  run: (store: InspectionStore, args: string[]) => unknown;
+  run: (store: InspectionStore, args: string[]) => unknown | Promise<unknown>;
 }
 
 const commands: Record<string, Command> = {
@@ -72,6 +79,61 @@ const commands: Record<string, Command> = {
     description: '浏览指定标定的报告目录第一页',
     run: (store, [id]) => store.list(id, undefined, 20),
   },
+  roll: {
+    arguments: ['setup.json', 'roll-manifest.json', 'windowing.json', 'output-dir'],
+    description: '按可配置窗高分窗流式处理长卷，逐窗留存报告（不载入全卷稠密场）',
+    run: (_store, [setupFile, manifestFile, windowingFile, outputDir]) => {
+      const setup = readSetup(read(setupFile));
+      const manifest = readRollManifest(read(manifestFile), setup);
+      const windowing = readWindowing(read(windowingFile));
+      const baseDir = dirname(resolve(manifestFile));
+      const streams: (RowStream | null)[] = setup.cameras.map(camera => {
+        const entry = manifest.cameras.find(item => item.camera === camera.id);
+        if (!entry) return null;
+        const path = isAbsolute(entry.file) ? entry.file : resolve(baseDir, entry.file);
+        return new JsonlRowStream(path, camera, entry.exposure);
+      });
+      const expectedRows = setup.cameras.map(camera => {
+        const entry = manifest.cameras.find(item => item.camera === camera.id);
+        return entry ? entry.rows : null;
+      });
+      return driveRoll({
+        setup,
+        rollId: manifest.id,
+        firstTick: manifest.firstTick,
+        totalRows: manifest.rows,
+        windowing,
+        streams,
+        expectedRows,
+        truth: [],
+        outputDir: resolve(outputDir),
+      }).then(result => ({
+        rollId: result.rollId,
+        fingerprint: fingerprint(result.regionsByFilter),
+        windowCount: result.windows.length,
+        radius: result.radius,
+        outputDir: resolve(outputDir),
+        windows: result.windows.map(window => ({
+          index: window.index,
+          core: window.core,
+          loaded: window.loaded,
+          shortBy: window.shortBy,
+          workingRows: window.workingRows,
+          cameras: window.cameras.map(camera => ({
+            camera: camera.camera,
+            required: camera.required,
+            lastReadTick: camera.lastReadTick,
+            exhausted: camera.exhausted,
+            satisfied: camera.satisfied,
+            invalidPixels: camera.invalidPixels,
+            gapPixels: camera.gapPixels,
+          })),
+        })),
+        regionsByFilter: result.regionsByFilter,
+        measurements: result.measurements,
+      }));
+    },
+  },
 };
 
 function help() {
@@ -80,7 +142,7 @@ function help() {
   ).join('\n');
 }
 
-function run(args: string[]) {
+async function run(args: string[]) {
   const [first, ...tail] = args;
   if (first === undefined || first === '--help') {
     console.log('用法 npm run inspect -- [--db path] 命令及参数\n' + help());
@@ -94,15 +156,13 @@ function run(args: string[]) {
   }
   const store = new InspectionStore(path ?? ':memory:');
   try {
-    console.log(JSON.stringify(command.run(store, tail), null, 2));
+    console.log(JSON.stringify(await command.run(store, tail), null, 2));
   } finally {
     store.close();
   }
 }
 
-try {
-  run(process.argv.slice(2));
-} catch (error) {
+run(process.argv.slice(2)).catch(error => {
   console.error(error instanceof Error ? error.message : String(error));
   process.exitCode = error instanceof InputError || error instanceof Missing || error instanceof Conflict ? 2 : 1;
-}
+});
